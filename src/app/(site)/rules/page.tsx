@@ -11,8 +11,8 @@ export const metadata: Metadata = {
     "Eligibility, team formation, competition conduct, submissions, judging and the TRIALATHON code of conduct.",
 };
 
-export default function RulesPage() {
-  const sections = listPublicRules();
+export default async function RulesPage() {
+  const sections = await listPublicRules();
 
   return (
     <>

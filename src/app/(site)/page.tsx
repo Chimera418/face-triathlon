@@ -44,21 +44,37 @@ function Section({
 const PART_ICONS = [Braces, ShieldAlert, Hammer];
 
 export default async function HomePage() {
-  const config = getSiteConfig();
-  const events = listPublicEvents();
-  const problems = listPublicProblems().slice(0, 3);
-  const announcements = listPublicAnnouncements(3);
-  const timeline = listPublicTimeline();
-  const prizes = listPublicPrizes().slice(0, 4);
-  const faqs = listPublicFaqs().slice(0, 6);
-  const scopes = listLeaderboardScopes();
-  const nextMilestone = getNextMilestone();
+  const [
+    config,
+    events,
+    allProblems,
+    announcements,
+    timeline,
+    allPrizes,
+    allFaqs,
+    scopes,
+    nextMilestone,
+  ] = await Promise.all([
+    getSiteConfig(),
+    listPublicEvents(),
+    listPublicProblems(),
+    listPublicAnnouncements(3),
+    listPublicTimeline(),
+    listPublicPrizes(),
+    listPublicFaqs(),
+    listLeaderboardScopes(),
+    getNextMilestone(),
+  ]);
+
+  const problems = allProblems.slice(0, 3);
+  const prizes = allPrizes.slice(0, 4);
+  const faqs = allFaqs.slice(0, 6);
 
   // Preview the first event's board, falling back to overall standings.
   const previewScope = scopes[0]?.slug ?? "overall";
-  const leaderboard = getLeaderboard(previewScope);
+  const leaderboard = await getLeaderboard(previewScope);
 
-  const totalProblems = listPublicProblems().length;
+  const totalProblems = allProblems.length;
   const totalTeams = events.length > 0 ? leaderboard.entries.length : 0;
 
   return (

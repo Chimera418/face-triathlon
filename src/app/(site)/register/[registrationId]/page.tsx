@@ -21,10 +21,12 @@ export default async function ConfirmationPage({
   params: Promise<{ registrationId: string }>;
 }) {
   const { registrationId } = await params;
-  const detail = getRegistrationDetail(registrationId);
+  const [detail, config] = await Promise.all([
+    getRegistrationDetail(registrationId),
+    getSiteConfig(),
+  ]);
   if (!detail) notFound();
 
-  const config = getSiteConfig();
   const { team, event, participants } = detail;
 
   return (

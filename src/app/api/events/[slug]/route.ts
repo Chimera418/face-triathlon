@@ -10,9 +10,12 @@ export function GET(
 ): Promise<Response> {
   return handle(async () => {
     const { slug } = await context.params;
-    const event = getPublicEvent(slug);
+    const event = await getPublicEvent(slug);
     if (!event) return fail(404, "Event not found.");
 
-    return ok({ event, problems: listProblemsForEvent(event.id, true) });
+    return ok(
+      { event, problems: await listProblemsForEvent(event.id, true) },
+      { headers: { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120" } },
+    );
   });
 }

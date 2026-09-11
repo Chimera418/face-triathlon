@@ -5,7 +5,9 @@ import { Panel } from "@/components/ui";
 
 export const metadata = { title: "Settings" };
 
-export default function AdminSettingsPage() {
+export default async function AdminSettingsPage() {
+  const values = await getSettingsMap();
+
   return (
     <>
       <AdminPageHeader
@@ -21,7 +23,7 @@ export default function AdminSettingsPage() {
         </p>
       </Panel>
 
-      <SettingsForm values={getSettingsMap()} labels={SETTING_LABELS} />
+      <SettingsForm values={values} labels={SETTING_LABELS} />
     </>
   );
 }

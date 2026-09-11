@@ -4,8 +4,8 @@ import { TeamTable } from "@/components/admin/TeamTable";
 
 export const metadata = { title: "Registrations" };
 
-export default function AdminRegistrationsPage() {
-  const { teams, participants, events } = getTeamTableData();
+export default async function AdminRegistrationsPage() {
+  const { teams, participants, events } = await getTeamTableData();
 
   return (
     <>

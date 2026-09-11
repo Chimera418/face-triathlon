@@ -23,7 +23,7 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const event = getPublicEvent(slug);
+  const event = await getPublicEvent(slug);
   if (!event) return { title: "Event not found" };
 
   return {
@@ -45,12 +45,14 @@ export default async function EventDetailPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const event = getPublicEvent(slug);
+  const event = await getPublicEvent(slug);
   if (!event) notFound();
 
-  const problems = listProblemsForEvent(event.id, true);
   const showLeaderboard = event.leaderboard_visible === 1;
-  const leaderboard = showLeaderboard ? getLeaderboard(event.slug) : null;
+  const [problems, leaderboard] = await Promise.all([
+    listProblemsForEvent(event.id, true),
+    showLeaderboard ? getLeaderboard(event.slug) : Promise.resolve(null),
+  ]);
   const accent = partAccent(event.part_number);
 
   return (

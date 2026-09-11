@@ -15,10 +15,10 @@ export default async function AdminLeaderboardPage({
   const params = await searchParams;
   const requested = typeof params.scope === "string" ? params.scope : "overall";
 
-  const scopes = listLeaderboardScopes();
+  const scopes = await listLeaderboardScopes();
   const valid = requested === "overall" || scopes.some((scope) => scope.slug === requested);
   const scope = valid ? requested : "overall";
-  const leaderboard = getLeaderboard(scope);
+  const leaderboard = await getLeaderboard(scope);
 
   return (
     <>

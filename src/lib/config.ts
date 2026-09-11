@@ -1,6 +1,9 @@
 import "server-only";
 
+import { cache } from "react";
+
 import { all } from "./db";
+import { cachedRead, TAG, TTL } from "./cache";
 
 /**
  * Central site configuration.
@@ -8,6 +11,12 @@ import { all } from "./db";
  * Defaults live here; every value can be overridden from Admin → Settings and is
  * stored in the `settings` table. Components read this instead of hardcoding
  * names, dates, emails or links.
+ *
+ * Both getters are wrapped in React's `cache()`: several places on one page
+ * read the config (the layout, the hero, the footer, `listPublicEvents`'s
+ * registration-switch check...) and over a network-backed Postgres connection
+ * that would otherwise be one round trip per call. `cache()` dedupes those
+ * into a single query per request/render pass.
  */
 
 export const SETTING_KEYS = [
@@ -105,20 +114,31 @@ function parseTeam(raw: string): TeamContact[] {
   }
 }
 
-/** Raw key/value map, defaults merged with database overrides. */
-export function getSettingsMap(): Record<SettingKey, string> {
-  const rows = all<{ key: string; value: string }>("SELECT key, value FROM settings");
-  const map = { ...DEFAULTS };
-  for (const row of rows) {
-    if ((SETTING_KEYS as readonly string[]).includes(row.key)) {
-      map[row.key as SettingKey] = row.value;
+/**
+ * Cross-request cache: the settings row set is read on essentially every page
+ * (layout, hero, footer, registration windows) but written only from
+ * Admin → Settings, so re-querying it per request is pure latency.
+ */
+const readSettingsMap = cachedRead(
+  async (): Promise<Record<SettingKey, string>> => {
+    const rows = await all<{ key: string; value: string }>("SELECT key, value FROM settings");
+    const map = { ...DEFAULTS };
+    for (const row of rows) {
+      if ((SETTING_KEYS as readonly string[]).includes(row.key)) {
+        map[row.key as SettingKey] = row.value;
+      }
     }
-  }
-  return map;
-}
+    return map;
+  },
+  ["settings-map"],
+  { tags: [TAG.settings], revalidate: TTL.config },
+);
 
-export function getSiteConfig(): SiteConfig {
-  const s = getSettingsMap();
+/** Raw key/value map, defaults merged with database overrides. */
+export const getSettingsMap = cache(readSettingsMap);
+
+export const getSiteConfig = cache(async (): Promise<SiteConfig> => {
+  const s = await getSettingsMap();
 
   const socials = Object.entries(SOCIAL_LABELS)
     .map(([key, label]) => ({ key, label, url: s[key as SettingKey]?.trim() ?? "" }))
@@ -139,7 +159,7 @@ export function getSiteConfig(): SiteConfig {
     socials,
     registrationEnabled: s["registration.enabled"] !== "0",
   };
-}
+});
 
 /** Human label for a settings key, used by the admin settings form. */
 export const SETTING_LABELS: Record<SettingKey, string> = {

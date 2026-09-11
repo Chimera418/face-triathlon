@@ -40,8 +40,8 @@ export interface ResourceDef {
   schema: ZodType<never>;
   /** Maps validated input to database columns. */
   toColumns: (input: never) => Record<string, SqlValue>;
-  list: () => unknown[];
-  /** Columns bumped to `datetime('now')` on write. */
+  list: () => Promise<unknown[]>;
+  /** Columns bumped to the current timestamp on write. */
   touch?: string[];
 }
 
@@ -57,7 +57,7 @@ type Def<T> = {
   table: string;
   schema: ZodType<T>;
   toColumns: (input: T) => Record<string, SqlValue>;
-  list: () => unknown[];
+  list: () => Promise<unknown[]>;
   touch?: string[];
 };
 

@@ -11,8 +11,8 @@ export const metadata: Metadata = {
     "Register your team for TRIALATHON — the three-part coding, cybersecurity and build competition.",
 };
 
-export default function RegisterPage() {
-  const events = listPublicEvents();
+export default async function RegisterPage() {
+  const events = await listPublicEvents();
   const open = events.filter((event) => event.registrationOpen);
 
   return (

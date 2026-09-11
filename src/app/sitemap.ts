@@ -22,7 +22,7 @@ const STATIC_ROUTES: Array<{ path: string; priority: number; frequency: "daily" 
 ];
 
 /** Includes every published event page, so new parts are indexed automatically. */
-export default function sitemap(): MetadataRoute.Sitemap {
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const now = new Date();
 
   const staticEntries = STATIC_ROUTES.map((route) => ({
@@ -32,7 +32,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
     priority: route.priority,
   }));
 
-  const eventEntries = listPublicEvents().map((event) => ({
+  const events = await listPublicEvents();
+  const eventEntries = events.map((event) => ({
     url: `${siteUrl}/events/${event.slug}`,
     lastModified: new Date(event.updated_at),
     changeFrequency: "weekly" as const,

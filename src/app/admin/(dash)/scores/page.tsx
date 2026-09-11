@@ -4,9 +4,9 @@ import { ScoreEditor } from "@/components/admin/ScoreEditor";
 
 export const metadata = { title: "Scores" };
 
-export default function AdminScoresPage() {
-  const rows = listScores();
-  const events = listAllEvents().map((event) => ({ slug: event.slug, name: event.name }));
+export default async function AdminScoresPage() {
+  const [rows, allEvents] = await Promise.all([listScores(), listAllEvents()]);
+  const events = allEvents.map((event) => ({ slug: event.slug, name: event.name }));
 
   return (
     <>

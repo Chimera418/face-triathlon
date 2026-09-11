@@ -1,5 +1,6 @@
 import { upsertScore, listScores } from "@/lib/data";
 import { scoreSchema } from "@/lib/domain/validation";
+import { revalidateContent, TAG } from "@/lib/cache";
 import { handle, ok, parseBody, requireAdminApi, assertSameOrigin } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -16,8 +17,9 @@ export function POST(request: Request): Promise<Response> {
     assertSameOrigin(request);
 
     const input = await parseBody(request, scoreSchema);
-    upsertScore(input);
+    await upsertScore(input);
 
+    revalidateContent(TAG.leaderboard);
     return ok({ ok: true });
   });
 }
@@ -27,6 +29,6 @@ export function GET(request: Request): Promise<Response> {
   return handle(async () => {
     await requireAdminApi();
     const event = new URL(request.url).searchParams.get("event") ?? undefined;
-    return ok(listScores(event));
+    return ok(await listScores(event));
   });
 }

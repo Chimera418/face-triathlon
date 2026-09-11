@@ -92,10 +92,13 @@ export default async function ProblemsPage({
     status: single("status"),
   };
 
-  const problems = listPublicProblems(filters);
-  const events = listPublicEvents();
-  const categories = listProblemCategories();
-  const total = listPublicProblems().length;
+  const [problems, events, categories, allProblems] = await Promise.all([
+    listPublicProblems(filters),
+    listPublicEvents(),
+    listProblemCategories(),
+    listPublicProblems(),
+  ]);
+  const total = allProblems.length;
 
   return (
     <>

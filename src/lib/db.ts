@@ -1,71 +1,93 @@
 import "server-only";
 
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync, mkdirSync } from "node:fs";
-import path from "node:path";
+import postgres from "postgres";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 /**
- * SQLite access via Node's built-in `node:sqlite` driver — no native build step
- * and no ORM. Every query below is parameterised; values are never concatenated
- * into SQL, which is what keeps injection off the table.
+ * Postgres access via `postgres` (porsager) — no ORM, every query below is a
+ * plain parameterised statement. Designed for Supabase: point `DATABASE_URL`
+ * at the "Transaction" connection pooler (port 6543) for serverless hosts, or
+ * the direct/session connection for a long-running Node process.
  *
- * The schema is applied on first connect. Every statement in `db/schema.sql` is
- * `CREATE ... IF NOT EXISTS`, so booting an existing database is a no-op.
+ * Booleans are still INTEGER 0|1 and timestamps are still TEXT — see
+ * db/schema.sql for why. That is what let this migration touch only this file
+ * plus the async plumbing, not every comparison in the app.
  */
 
-const DB_FILE = process.env.DATABASE_PATH ?? path.join("data", "trialathon.db");
-
-// Next.js reloads modules on every edit in dev; cache the handle on globalThis
-// so we do not leak a file handle per hot reload.
-const globalForDb = globalThis as unknown as { __trialathonDb?: DatabaseSync };
-
-function connect(): DatabaseSync {
-  // The path is configurable via DATABASE_PATH, so the bundler cannot statically
-  // resolve it. Opt out of tracing rather than pulling the whole project in.
-  const absolute = path.isAbsolute(DB_FILE)
-    ? DB_FILE
-    : path.join(/* turbopackIgnore: true */ process.cwd(), DB_FILE);
-  mkdirSync(path.dirname(absolute), { recursive: true });
-
-  const connection = new DatabaseSync(absolute);
-  // WAL keeps reads (public site) from blocking writes (admin dashboard).
-  connection.exec("PRAGMA journal_mode = WAL");
-  connection.exec("PRAGMA foreign_keys = ON");
-  connection.exec("PRAGMA busy_timeout = 5000");
-
-  const schema = readFileSync(path.join(process.cwd(), "db", "schema.sql"), "utf8");
-  connection.exec(schema);
-
-  return connection;
-}
-
-export function db(): DatabaseSync {
-  if (!globalForDb.__trialathonDb) {
-    globalForDb.__trialathonDb = connect();
+function connectionString(): string {
+  const url = process.env.DATABASE_URL ?? process.env.POSTGRES_URL;
+  if (!url) {
+    throw new Error(
+      "DATABASE_URL is not set. Copy .env.example to .env.local and paste your " +
+        "Supabase connection string (Project Settings → Database → Connection string, " +
+        "\"Transaction\" pooler mode for serverless hosting).",
+    );
   }
-  return globalForDb.__trialathonDb;
+  return url;
 }
 
-/** SQLite accepts numbers, strings, null, bigint and buffers as bound values. */
-export type SqlValue = string | number | bigint | null | Uint8Array;
+// Next.js reloads modules on every edit in dev; cache the pool on globalThis so
+// hot reload does not open a new connection pool on every save.
+const globalForDb = globalThis as unknown as { __trialathonSql?: postgres.Sql };
 
-/** node:sqlite returns null-prototype rows; normalise them to plain objects. */
-function plain<T>(row: unknown): T {
-  return { ...(row as object) } as T;
+function connect(): postgres.Sql {
+  return postgres(connectionString(), {
+    // Supabase's pooler is PgBouncer in transaction mode, which does not
+    // support prepared statements across requests.
+    prepare: false,
+    // A page that loads several independent things does so with Promise.all;
+    // if the pool is smaller than that fan-out, those queries serialise into
+    // waves and the page pays the round trip several times over. 10 covers the
+    // widest fan-out here (the homepage) in a single wave, while staying small
+    // enough that many concurrent serverless instances don't exhaust the
+    // pooler — which is multiplexing them down to far fewer real backends.
+    max: 10,
+    // Release idle connections quickly so a scaled-out deployment doesn't sit
+    // on connections it isn't using.
+    idle_timeout: 20,
+    connect_timeout: 10,
+  });
 }
 
-export function all<T>(sql: string, ...params: SqlValue[]): T[] {
-  return db()
-    .prepare(sql)
-    .all(...params)
-    .map((row) => plain<T>(row));
+function pool(): postgres.Sql {
+  globalForDb.__trialathonSql ??= connect();
+  return globalForDb.__trialathonSql;
 }
 
-export function get<T>(sql: string, ...params: SqlValue[]): T | null {
-  const row = db()
-    .prepare(sql)
-    .get(...params);
-  return row === undefined ? null : plain<T>(row);
+/**
+ * Holds the active transaction's `sql` tag while `transaction()` is running,
+ * so `all/get/run` below can join it without every call site having to thread
+ * a connection object through — the call sites read exactly as they did against
+ * SQLite, they just gained `await`.
+ */
+const txContext = new AsyncLocalStorage<postgres.TransactionSql>();
+
+function active(): postgres.Sql | postgres.TransactionSql {
+  return txContext.getStore() ?? pool();
+}
+
+/** Bound values accepted by `postgres` tagged-template queries. */
+export type SqlValue = string | number | bigint | null | boolean | Uint8Array;
+
+/**
+ * `postgres` uses tagged templates, not `?` placeholders. `all/get/run` accept
+ * plain `?`-style SQL strings (unchanged from the SQLite version) and splice
+ * the params in as `sql.unsafe(text, params)` — still fully parameterised on
+ * the wire, just via positional `$1, $2, ...` under the hood rather than a tag.
+ */
+function toPositional(query: string): string {
+  let index = 0;
+  return query.replace(/\?/g, () => `$${++index}`);
+}
+
+export async function all<T>(query: string, ...params: SqlValue[]): Promise<T[]> {
+  const rows = await active().unsafe(toPositional(query), params as never[]);
+  return rows as unknown as T[];
+}
+
+export async function get<T>(query: string, ...params: SqlValue[]): Promise<T | null> {
+  const rows = await all<T>(query, ...params);
+  return rows[0] ?? null;
 }
 
 export interface RunResult {
@@ -73,40 +95,44 @@ export interface RunResult {
   lastInsertRowid: number;
 }
 
-export function run(sql: string, ...params: SqlValue[]): RunResult {
-  const result = db()
-    .prepare(sql)
-    .run(...params);
+/**
+ * For UPDATE/DELETE, `changes` comes from the driver's row count.
+ * For INSERT, callers that need the new id must include `RETURNING id` in
+ * `query` themselves — `run()` reads it off the first returned row when present.
+ */
+export async function run(query: string, ...params: SqlValue[]): Promise<RunResult> {
+  const rows = await active().unsafe(toPositional(query), params as never[]);
+  const first = (rows as unknown as Array<{ id?: number }>)[0];
   return {
-    changes: Number(result.changes),
-    lastInsertRowid: Number(result.lastInsertRowid),
+    changes: rows.count,
+    lastInsertRowid: typeof first?.id === "number" ? first.id : 0,
   };
 }
 
 /**
- * Runs `fn` inside a transaction, rolling back if it throws. Used for
- * multi-table writes such as registration (team + participants must be atomic).
+ * Runs `fn` inside a real Postgres transaction (`sql.begin`), rolling back if
+ * it throws. Used for multi-table writes such as registration (team +
+ * participants + score must be atomic).
+ *
+ * `fn` itself stays synchronous-looking — it calls the same `all/get/run`
+ * helpers, which pick up the active transaction via AsyncLocalStorage.
  */
-export function transaction<T>(fn: () => T): T {
-  const connection = db();
-  connection.exec("BEGIN IMMEDIATE");
-  try {
-    const result = fn();
-    connection.exec("COMMIT");
-    return result;
-  } catch (error) {
-    try {
-      connection.exec("ROLLBACK");
-    } catch {
-      // The transaction was already rolled back by SQLite; surface the original error.
-    }
-    throw error;
-  }
+export async function transaction<T>(fn: () => Promise<T>): Promise<T> {
+  // `postgres`'s `.begin()` return type is `UnwrapPromiseArray<T>`, which it
+  // cannot unify with our own `T` — the runtime behaviour (resolve to fn's
+  // return value, or reject and roll back if fn throws) is exactly right.
+  const result = await pool().begin((tx) => txContext.run(tx, fn));
+  return result as T;
 }
 
-/** True when an error is a SQLite uniqueness violation. */
+/** True when an error is a Postgres uniqueness violation (SQLSTATE 23505). */
 export function isUniqueViolation(error: unknown): boolean {
-  return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: string }).code === "23505"
+  );
 }
 
 /** Booleans are stored as INTEGER 0|1. */

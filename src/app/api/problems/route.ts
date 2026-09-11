@@ -8,12 +8,13 @@ export function GET(request: Request): Promise<Response> {
   return handle(async () => {
     const params = new URL(request.url).searchParams;
     return ok(
-      listPublicProblems({
+      await listPublicProblems({
         event: params.get("event") ?? undefined,
         category: params.get("category") ?? undefined,
         difficulty: params.get("difficulty") ?? undefined,
         status: params.get("status") ?? undefined,
       }),
+      { headers: { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120" } },
     );
   });
 }

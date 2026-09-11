@@ -9,8 +9,8 @@ export const metadata: Metadata = {
   description: "Reach the TRIALATHON organising team and join the community channels.",
 };
 
-export default function ContactPage() {
-  const config = getSiteConfig();
+export default async function ContactPage() {
+  const config = await getSiteConfig();
 
   return (
     <>

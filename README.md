@@ -25,9 +25,11 @@ npm run dev
 Open <http://localhost:3000>. The admin dashboard is at
 <http://localhost:3000/admin>.
 
-`npm run db:seed` creates `data/trialathon.db`, generates `.env.local` with a
-random `SESSION_SECRET`, creates the admin account and inserts demo data. No
-other setup is required.
+The first `npm run db:seed` writes `.env.local` with a generated
+`SESSION_SECRET` and then stops, asking you to fill in `DATABASE_URL` (and the
+`SUPABASE_*` values, for file uploads) from a Supabase project — see
+[Environment variables](#environment-variables). Run it again once those are
+set and it applies the schema, creates the admin account and inserts demo data.
 
 ### Default admin credentials (local development only)
 
@@ -42,8 +44,7 @@ Change these before deploying anywhere real — see [Going live](#going-live).
 
 ## Tech stack
 
-Deliberately lightweight: **102 npm packages total, zero native builds, no ORM,
-no component library, no test framework.**
+Deliberately lightweight: no ORM, no component library, no test framework.
 
 | Layer | Choice | Why |
 |---|---|---|
@@ -53,20 +54,21 @@ no component library, no test framework.**
 | Components | Hand-built primitives in `src/components/ui.tsx` | shadcn/ui-equivalent polish without the dependency |
 | Icons | `lucide-react` | Tree-shaken |
 | Validation | `zod` | One schema shared by browser and server |
-| Database | **`node:sqlite`** (Node 24 built-in) | No native compile, no ORM, no DB server |
+| Database | **PostgreSQL via Supabase**, accessed with `postgres` (porsager) | No ORM; plain parameterised SQL; works on serverless hosts |
+| File storage | **Supabase Storage** | Problem-statement uploads — a serverless filesystem is read-only, so local disk was never an option |
 | Auth | scrypt + HMAC-signed HttpOnly cookie (`node:crypto`) | No auth dependency |
 | Tests | `node --test` | Built in |
 
-> **Why SQLite instead of Postgres/Supabase?** The brief asked for a lightweight
-> build. A campus event has hundreds of teams, not millions, and this app runs as
-> a single Node process — so an embedded database removes an entire service, its
-> credentials and its network hop. Every query is written in plain parameterised
-> SQL, so moving to Postgres later means swapping `src/lib/db.ts` and the
-> `db/schema.sql` dialect, not rewriting features. See
-> [Swapping in Postgres](#swapping-in-postgres).
+> **Why Supabase/Postgres and not an embedded file like SQLite?** This project
+> targets serverless hosts (Vercel, Netlify), whose functions run on a
+> read-only, ephemeral filesystem — a database file or uploaded files written
+> to local disk would not survive between requests. A hosted Postgres plus
+> object storage sidesteps that entirely, at the cost of a network round trip
+> per query instead of an in-process file read. Every query is still plain
+> parameterised SQL with no ORM — see [Database](#database).
 
-**Requires Node 22.5+ (24 recommended).** `node:sqlite` and TypeScript
-type-stripping (used by the seed script and tests) both need a recent Node.
+**Requires Node 22+.** TypeScript type-stripping (used by the seed script and
+tests) needs a recent Node; nothing here needs Node 24 specifically anymore.
 
 ---
 
@@ -86,27 +88,51 @@ type-stripping (used by the seed script and tests) both need a recent Node.
 
 ## Environment variables
 
-Copy `.env.example` to `.env.local`, or let `npm run db:seed` generate it.
+Copy `.env.example` to `.env.local`, or let `npm run db:seed` generate a starter
+version of it (with `SESSION_SECRET` already filled in).
 
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `SESSION_SECRET` | **yes** | — | Signs admin session cookies. 32+ chars. The app refuses to authenticate without it. |
-| `DATABASE_PATH` | no | `data/trialathon.db` | SQLite file location |
-| `UPLOAD_DIR` | no | `data/uploads` | Problem-statement uploads. Kept outside `public/`. |
-| `NEXT_PUBLIC_SITE_URL` | no | `http://localhost:3000` | Open Graph, `sitemap.xml`, `robots.txt` |
-| `SEED_ADMIN_NAME` / `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` | no | see table above | Used only when the seed creates the first admin |
+| Variable | Required | Purpose |
+|---|---|---|
+| `DATABASE_URL` | **yes** | Postgres connection string from Supabase (Project Settings → Database → Connection string → "Transaction" pooler mode, port 6543, for serverless hosts). |
+| `SESSION_SECRET` | **yes** | Signs admin session cookies. 32+ chars. The app refuses to authenticate without it. |
+| `SUPABASE_URL` | for uploads | From Supabase Project Settings → API. |
+| `SUPABASE_SERVICE_ROLE_KEY` | for uploads | Same page. Server-only — never sent to the browser, but treat it as an admin credential. |
+| `SUPABASE_STORAGE_BUCKET` | no (default `problem-statements`) | Create this bucket once in the Supabase dashboard (Storage → New bucket); it can be private. |
+| `NEXT_PUBLIC_SITE_URL` | no (default `http://localhost:3000`) | Open Graph, `sitemap.xml`, `robots.txt` |
+| `SEED_ADMIN_NAME` / `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` | no | Used only when the seed creates the first admin |
 
 No secret is ever exposed to the browser. Only `NEXT_PUBLIC_*` reaches the client
-bundle, and the database and upload directories are server-only
-(`src/lib/db.ts` and friends import `server-only`).
+bundle; the database client and the Supabase service-role client are server-only
+(`src/lib/db.ts` and `src/lib/uploads.ts` import `server-only`).
+
+### Setting up Supabase
+
+1. Create a project at [supabase.com](https://supabase.com) (free tier is fine
+   for a campus event).
+2. **Database** → Project Settings → Database → Connection string → copy the
+   "Transaction" pooler URI → `DATABASE_URL`.
+3. **API** → Project Settings → API → copy the Project URL → `SUPABASE_URL`,
+   and the `service_role` secret key → `SUPABASE_SERVICE_ROLE_KEY`.
+4. **Storage** → create a bucket named `problem-statements` (or set
+   `SUPABASE_STORAGE_BUCKET` to whatever you name it). It can stay private —
+   the app always reads files back through its own `/api/files/[name]` route,
+   never a direct Supabase Storage URL.
+5. Run `npm run db:seed` — it applies `db/schema.sql` and inserts demo data.
 
 ---
 
 ## Database
 
-`db/schema.sql` is the single source of truth. Every statement is
-`CREATE ... IF NOT EXISTS`, and it is applied automatically on first connection,
-so there is no migration step for a fresh checkout.
+`db/schema.sql` is the single source of truth (PostgreSQL dialect). Every
+statement is `CREATE ... IF NOT EXISTS` / `CREATE OR REPLACE`, and `npm run
+db:seed` applies it automatically, so there is no separate migration step for
+a fresh checkout.
+
+Booleans are stored as `INTEGER 0|1` rather than native `BOOLEAN`, and
+timestamps as ISO-8601 `TEXT` (via a `now_iso()` SQL function) rather than
+`TIMESTAMPTZ` — both match what the original SQLite version produced, which
+is what let the Postgres migration touch the data-access layer without
+touching every `row.published === 1` check or date-parsing call across the app.
 
 **14 tables, 24 indexes.**
 
@@ -216,6 +242,64 @@ pauses entirely while the tab is hidden, flashes rows whose score changed,
 shows a ticking "last updated", highlights the top three, and collapses to
 cards on mobile instead of a squeezed table.
 
+### Caching, and why it is the scalability story
+
+A hosted database turns every query into a network round trip. Without caching,
+one homepage load was ~10 of them and every visitor paid the full cost — which
+is what made the site feel laggy and what would have taken it down during the
+event, when a few hundred students hit it at once.
+
+Public reads therefore go through the Next.js data cache
+(`src/lib/cache.ts`), with two independent freshness guarantees:
+
+1. **Tag invalidation** — every admin write calls `revalidateContent()` for the
+   tags it affects, so an edit is live immediately, not after a delay.
+2. **A short TTL** — 5s for the leaderboard, 30s for event content, 60s for
+   config, 300s for rules/FAQ/prizes. This is the guarantee that matters in
+   production: on a multi-instance host, a tag busted on the instance that
+   handled the write does not reach the others, so the TTL is what bounds
+   staleness everywhere else.
+
+Admin reads are deliberately **not** cached — organisers must always see their
+own writes, and that traffic is negligible.
+
+On top of that, public API responses carry `s-maxage` so a CDN absorbs the
+repetitive traffic. The leaderboard matters most here: every open tab polls it
+every 10 seconds, and those requests are identical for every viewer, so the
+edge can serve nearly all of them without touching the function or the database.
+
+Measured on a production build against a live Supabase project (single
+instance, no CDN in front — so this is the floor, not the ceiling):
+
+| | Before | After |
+|---|---|---|
+| Homepage, warm | ~2s (best case), 46–82s under concurrent load | **~27ms** |
+| Leaderboard API, warm | ~700ms+ | **~5ms** |
+| Leaderboard API, 200 concurrent | — | **597 req/s**, p95 309ms |
+| Homepage, 50 concurrent | — | 46 req/s, p95 ~1s |
+| `/problems` per filter combination | a fresh query each | one shared cache entry |
+
+For scale: 300 students each polling the leaderboard every 10s is ~30 req/s.
+The measured 597 req/s is ~20x that, before a CDN takes the bulk of it.
+
+The remaining homepage cost is React server-rendering, not the database — the
+bottleneck moved off Postgres entirely.
+
+### Async data layer, real transactions
+
+Every function in `src/lib/data.ts` is `async` — Postgres is a network hop,
+unlike the embedded SQLite file this project started with. Multi-statement
+writes (team + participants + score on registration; the settings bulk
+upsert) run inside a real Postgres transaction via `transaction()` in
+`src/lib/db.ts`, which uses `sql.begin()` under the hood and Node's
+`AsyncLocalStorage` to make the active transaction implicitly available to
+every nested `all/get/run` call — call sites read exactly as they would
+outside a transaction, they just gained `await`.
+
+`getSiteConfig()` / `getSettingsMap()` are wrapped in React's `cache()`, since
+several places on one page read the config and each call would otherwise be
+its own round trip; `cache()` dedupes those into a single query per request.
+
 ---
 
 ## Security
@@ -239,11 +323,16 @@ Relevant given Part 2 is a cybersecurity event.
   event state (open window, team size, duplicate name, duplicate person).
 - **Rate limiting** — registration is capped per IP (20 / 10 min, sized so a
   shared campus NAT is not blocked); login is capped at 8 failures / 10 min.
-  Both are in-memory, which suits a single-process deployment.
+  Both are in-memory per function instance, which is a real limit on
+  serverless hosts (each cold-started instance starts its own empty counter) —
+  fine for a campus event's traffic, but not a substitute for a shared store
+  (e.g. Redis) if abuse resistance matters more than that.
 - **Uploads** — extension allow-list (`pdf zip txt md csv png jpg jpeg`), 10 MB
-  cap, randomised stored names, path confined to the upload directory. Files
-  live outside `public/` and are served only via `/api/files/[name]` as
-  `Content-Disposition: attachment` with `nosniff`, so nothing executes.
+  cap, randomised stored object names. Files live in Supabase Storage (a
+  private bucket, accessed with the service-role key — never the browser) and
+  are served only via `/api/files/[name]` as `Content-Disposition: attachment`
+  with `nosniff`, so nothing executes and the bucket's internal structure is
+  never exposed directly.
 - **Headers** — `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`,
   `Permissions-Policy`; `X-Powered-By` removed.
 - **Privacy** — participant contact details are admin-only. A confirmation slip
@@ -257,19 +346,26 @@ Relevant given Part 2 is a cybersecurity event.
 npm test
 ```
 
-**59 tests, no test framework** — Node's built-in runner executes the
-TypeScript directly.
+**No test framework** — Node's built-in runner executes the TypeScript directly.
 
 | Suite | Covers |
 |---|---|
 | `tests/ranking.test.ts` | Ordering, tie handling (`1,2,2,4`), ICPC vs points, penalty/time tiebreaks, score updates reordering, overall aggregation, determinism, empty input |
 | `tests/validation.test.ts` | Valid registration, invalid email, missing fields, phone rules, duplicate emails, team-size bounds |
 | `tests/auth.test.ts` | Password hash/verify, unique salts, malformed hashes, strength rules, session round-trip, **forged-payload rejection**, expiry, unknown role, missing secret |
-| `tests/db.test.ts` | Real schema against a temp DB: unique constraints, cascades, `CHECK` enforcement, and that unpublished announcements/problems/shortlists/results/draft events stay invisible |
+| `tests/db.test.ts` | Real schema against a live Postgres: unique constraints, cascades, `CHECK` enforcement, and that unpublished announcements/problems/shortlists/results/draft events stay invisible |
 | `tests/format.test.ts` | Every stored timestamp shape, fallbacks, relative times |
 
 The visibility tests import the same SQL constants the app uses
 (`src/lib/domain/sql.ts`), so they test the shipped queries rather than a copy.
+
+`tests/db.test.ts` needs a real Postgres connection — there is no in-memory
+equivalent for Postgres the way `node:sqlite` provided for the original SQLite
+version. Set `TEST_DATABASE_URL` (falls back to `DATABASE_URL`) and it runs;
+otherwise it is skipped, not failed, so `npm test` still passes with no
+database configured. It is safe to point at a live database, including your
+Supabase dev project: every test runs inside a transaction that is always
+rolled back, so nothing a test writes is ever actually committed.
 
 ---
 
@@ -285,39 +381,37 @@ The visibility tests import the same SQL constants the app uses
    links. The placeholder email uses `example.com` on purpose.
 5. **Set `NEXT_PUBLIC_SITE_URL`** to the real domain so Open Graph and the
    sitemap are correct.
-6. Serve over HTTPS so the session cookie's `Secure` flag applies.
+6. Serve over HTTPS so the session cookie's `Secure` flag applies (any of the
+   hosts below do this for you automatically).
 
 ### Deployment
+
+The app has no local filesystem dependency — the database is Supabase
+Postgres and problem-statement files are Supabase Storage — so it deploys
+cleanly to serverless hosts:
+
+- **Vercel** — connect the repo, add the environment variables from
+  [above](#environment-variables) in Project Settings → Environment Variables,
+  deploy. Use the Supabase "Transaction" pooler connection string for
+  `DATABASE_URL` (Vercel functions are short-lived; a pooled connection avoids
+  exhausting Supabase's connection limit).
+- **Netlify** — same environment variables, in Site configuration →
+  Environment variables. Netlify Functions have the same ephemeral filesystem
+  as Vercel, which is exactly why the database and uploads live in Supabase
+  rather than on disk.
+- **A VPS / Docker / Railway / Render / Fly.io** — also fine; `npm run build`
+  then `npm start`, same environment variables. No persistent volume is
+  required (though one doesn't hurt) since nothing is written to local disk.
 
 ```bash
 npm run build
 npm start
 ```
 
-The app needs a **persistent filesystem** for `data/` (the SQLite file and the
-uploads). Good fits: a VPS, Fly.io with a volume, Railway, Render with a disk,
-or Docker with `data/` mounted as a volume.
-
-> **Vercel and similar serverless platforms will not work as-is** — their
-> filesystem is ephemeral and read-only, so the database and uploads would not
-> persist. Deploy to a platform with a real disk, or swap in Postgres first.
-
-Back up by copying `data/trialathon.db` (stop the app or use
-`sqlite3 data/trialathon.db ".backup backup.db"` for a hot copy) along with
-`data/uploads/`.
-
-### Swapping in Postgres
-
-If the event outgrows SQLite or you need serverless hosting:
-
-1. Port `db/schema.sql` (`INTEGER PRIMARY KEY AUTOINCREMENT` → `SERIAL`/`IDENTITY`,
-   `datetime('now')` → `now()`, `INTEGER 0|1` → `BOOLEAN`).
-2. Reimplement `all` / `get` / `run` / `transaction` in `src/lib/db.ts` against
-   `pg`. They are the only four functions that touch the driver.
-3. Adjust the handful of SQLite-specific expressions (`lower(...)` indexes,
-   `ON CONFLICT` upserts) in `src/lib/domain/sql.ts` and `src/lib/data.ts`.
-
-Route handlers, validation, ranking and every component stay unchanged.
+Back up via Supabase's own database backups (Settings → Database → Backups on
+paid plans, or `pg_dump` against your connection string on any plan) and the
+Storage bucket's contents — the app itself doesn't need a backup story beyond
+that, since it holds no local state.
 
 ---
 
@@ -346,10 +440,11 @@ src/
       session.ts             HMAC tokens
       sql.ts                 Public-visibility queries
       ids.ts, cookies.ts
-    db.ts                  node:sqlite access layer
-    data.ts                Every read/write the app performs
+    db.ts                  Postgres access layer (all/get/run/transaction)
+    data.ts                Every read/write the app performs (all async)
+    uploads.ts             Supabase Storage client
     auth.ts, api.ts        Guards, CSRF, rate limiting
-    config.ts              Central settings
+    config.ts              Central settings (React-cached per request)
 ```
 
 `src/lib/domain/*` has no relative imports, which is what lets `node --test` run

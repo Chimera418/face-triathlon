@@ -1,18 +1,15 @@
-import { writeFile, mkdir } from "node:fs/promises";
-import path from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { safeFileName } from "@/lib/domain/ids";
-import { ALLOWED_UPLOAD_TYPES, MAX_UPLOAD_BYTES, uploadDir } from "@/lib/uploads";
+import { ALLOWED_UPLOAD_TYPES, MAX_UPLOAD_BYTES, uploadToStorage } from "@/lib/uploads";
 import { handle, ok, fail, requireAdminApi, assertSameOrigin } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
 
 /**
- * POST /api/admin/uploads — stores one problem-statement file.
- *
- * Files are written outside the public directory and are only reachable through
- * `/api/files/[name]`, which serves them as inert attachments.
+ * POST /api/admin/uploads — stores one problem-statement file in Supabase
+ * Storage and is only reachable through `/api/files/[name]`, which serves it
+ * back as an inert attachment.
  */
 export function POST(request: Request): Promise<Response> {
   return handle(async () => {
@@ -30,7 +27,8 @@ export function POST(request: Request): Promise<Response> {
 
     const cleanName = safeFileName(file.name);
     const extension = cleanName.includes(".") ? cleanName.split(".").pop()! : "";
-    if (!ALLOWED_UPLOAD_TYPES.has(extension)) {
+    const contentType = ALLOWED_UPLOAD_TYPES.get(extension);
+    if (!contentType) {
       return fail(
         415,
         `Unsupported file type ".${extension}". Allowed: ${[...ALLOWED_UPLOAD_TYPES.keys()].join(", ")}.`,
@@ -39,16 +37,9 @@ export function POST(request: Request): Promise<Response> {
 
     // Random prefix prevents collisions and stops one upload overwriting another.
     const storedName = `${randomBytes(8).toString("hex")}-${cleanName}`;
-    const directory = uploadDir();
-    await mkdir(directory, { recursive: true });
+    const body = Buffer.from(await file.arrayBuffer());
 
-    const target = path.resolve(directory, storedName);
-    // Defence in depth: the resolved path must stay inside the upload directory.
-    if (!target.startsWith(path.resolve(directory) + path.sep)) {
-      return fail(400, "Invalid file name.");
-    }
-
-    await writeFile(target, Buffer.from(await file.arrayBuffer()));
+    await uploadToStorage(storedName, body, contentType);
 
     return ok({ fileUrl: `/api/files/${storedName}`, fileName: cleanName }, { status: 201 });
   });

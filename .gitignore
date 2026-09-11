@@ -5,12 +5,6 @@ build/
 .env
 .env.local
 .env*.local
-data/*.db
-data/*.db-journal
-data/*.db-wal
-data/*.db-shm
-data/uploads/*
-!data/uploads/.gitkeep
 *.tsbuildinfo
 next-env.d.ts
 .DS_Store

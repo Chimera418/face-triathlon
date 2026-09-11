@@ -8,8 +8,8 @@ import { Footer } from "@/components/site/Footer";
  */
 export const dynamic = "force-dynamic";
 
-export default function SiteLayout({ children }: { children: React.ReactNode }) {
-  const config = getSiteConfig();
+export default async function SiteLayout({ children }: { children: React.ReactNode }) {
+  const config = await getSiteConfig();
 
   return (
     <div className="flex min-h-screen flex-col">

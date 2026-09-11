@@ -53,8 +53,14 @@ export function Navbar({ siteName }: { siteName: string }) {
     };
   }, [open]);
 
-  const isActive = (href: string) =>
-    href === "/" ? pathname === "/" : pathname.startsWith(href.split("#")[0] ?? href) && href !== "/";
+  const isActive = (href: string) => {
+    // "About" is an in-page anchor ("/#about"), not a route — split() left its
+    // base path as "/", which starts every pathname, so it always came back
+    // active no matter what page you were on. Anchor links aren't a "page",
+    // so they never get the active treatment.
+    if (href.includes("#")) return false;
+    return href === "/" ? pathname === "/" : pathname.startsWith(href);
+  };
 
   return (
     <header

@@ -1,5 +1,6 @@
 import { run } from "@/lib/db";
 import { getResource } from "@/lib/admin/resources";
+import { revalidateContent, RESOURCE_TAGS } from "@/lib/cache";
 import { handle, ok, fail, requireAdminApi, assertSameOrigin, ApiError } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,7 @@ async function resolve(context: { params: Promise<{ resource: string; id: string
   if (!def) throw new ApiError(404, "Unknown resource.");
   if (!Number.isInteger(numericId) || numericId <= 0) throw new ApiError(400, "Invalid id.");
 
-  return { def, id: numericId };
+  return { def, id: numericId, resource };
 }
 
 export function PUT(
@@ -30,7 +31,7 @@ export function PUT(
     await requireAdminApi();
     assertSameOrigin(request);
 
-    const { def, id } = await resolve(context);
+    const { def, id, resource } = await resolve(context);
 
     let body: unknown;
     try {
@@ -55,9 +56,10 @@ export function PUT(
     const names = Object.keys(columns);
     const sql = `UPDATE ${def.table} SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ?`;
 
-    const result = run(sql, ...names.map((name) => columns[name]!), id);
+    const result = await run(sql, ...names.map((name) => columns[name]!), id);
     if (result.changes === 0) return fail(404, "Record not found.");
 
+    revalidateContent(...(RESOURCE_TAGS[resource] ?? []));
     return ok({ ok: true });
   });
 }
@@ -70,11 +72,12 @@ export function DELETE(
     await requireAdminApi();
     assertSameOrigin(request);
 
-    const { def, id } = await resolve(context);
+    const { def, id, resource } = await resolve(context);
 
-    const result = run(`DELETE FROM ${def.table} WHERE id = ?`, id);
+    const result = await run(`DELETE FROM ${def.table} WHERE id = ?`, id);
     if (result.changes === 0) return fail(404, "Record not found.");
 
+    revalidateContent(...(RESOURCE_TAGS[resource] ?? []));
     return ok({ ok: true });
   });
 }

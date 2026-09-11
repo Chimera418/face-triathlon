@@ -1,5 +1,6 @@
 import { run } from "@/lib/db";
 import { getResource } from "@/lib/admin/resources";
+import { revalidateContent, RESOURCE_TAGS } from "@/lib/cache";
 import { handle, ok, fail, requireAdminApi, assertSameOrigin, ApiError } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +26,7 @@ export function GET(
     const def = getResource(resource);
     if (!def) return fail(404, "Unknown resource.");
 
-    return ok(def.list());
+    return ok(await def.list());
   });
 }
 
@@ -64,9 +65,14 @@ export function POST(
     const names = Object.keys(columns);
     const sql =
       `INSERT INTO ${def.table} (${names.join(", ")}) ` +
-      `VALUES (${names.map(() => "?").join(", ")})`;
+      `VALUES (${names.map(() => "?").join(", ")}) RETURNING id`;
 
-    const result = run(sql, ...names.map((name) => columns[name]!));
+    const result = await run(sql, ...names.map((name) => columns[name]!));
+
+    // Drop the public cache for this content type so the new row is live now
+    // rather than when its TTL happens to expire.
+    revalidateContent(...(RESOURCE_TAGS[resource] ?? []));
+
     return ok({ id: result.lastInsertRowid }, { status: 201 });
   });
 }

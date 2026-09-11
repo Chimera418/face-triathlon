@@ -9,8 +9,8 @@ export const metadata: Metadata = {
   description: "Every TRIALATHON stage from registration through to the final results.",
 };
 
-export default function TimelinePage() {
-  const stages = listPublicTimeline();
+export default async function TimelinePage() {
+  const stages = await listPublicTimeline();
 
   return (
     <>

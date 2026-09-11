@@ -1,5 +1,6 @@
 import { run } from "@/lib/db";
 import { teamStatusSchema } from "@/lib/domain/validation";
+import { revalidateContent, TAG } from "@/lib/cache";
 import { handle, ok, fail, parseBody, requireAdminApi, assertSameOrigin, ApiError } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -18,7 +19,7 @@ export function PATCH(
     if (!Number.isInteger(teamId) || teamId <= 0) throw new ApiError(400, "Invalid team id.");
 
     const input = await parseBody(request, teamStatusSchema);
-    const result = run(
+    const result = await run(
       "UPDATE teams SET status = ?, notes = COALESCE(?, notes) WHERE id = ?",
       input.status,
       input.notes ?? null,
@@ -26,6 +27,8 @@ export function PATCH(
     );
     if (result.changes === 0) return fail(404, "Team not found.");
 
+    // A disqualified or deleted team drops off the public standings.
+    revalidateContent(TAG.leaderboard, TAG.shortlists, TAG.results);
     return ok({ ok: true });
   });
 }
@@ -43,9 +46,11 @@ export function DELETE(
     const teamId = Number(id);
     if (!Number.isInteger(teamId) || teamId <= 0) throw new ApiError(400, "Invalid team id.");
 
-    const result = run("DELETE FROM teams WHERE id = ?", teamId);
+    const result = await run("DELETE FROM teams WHERE id = ?", teamId);
     if (result.changes === 0) return fail(404, "Team not found.");
 
+    // A disqualified or deleted team drops off the public standings.
+    revalidateContent(TAG.leaderboard, TAG.shortlists, TAG.results);
     return ok({ ok: true });
   });
 }

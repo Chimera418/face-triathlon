@@ -1,11 +1,13 @@
 import "server-only";
 
-import { all, get, run, transaction, isUniqueViolation } from "./db";
+import { all, get, run, transaction, isUniqueViolation, type RunResult } from "./db";
 import * as SQL from "./domain/sql";
 import { rankRows, aggregateOverall, type RankableRow } from "./domain/ranking";
 import { generateRegistrationId, generateTeamCode } from "./domain/ids";
 import { checkTeamSize, type RegistrationInput } from "./domain/validation";
 import { getSiteConfig } from "./config";
+import { parseStamp } from "./format";
+import { cachedRead, TAG, TTL } from "./cache";
 import type {
   AnnouncementRow,
   EventDto,
@@ -23,7 +25,12 @@ import type {
   TimelineRow,
 } from "./types";
 
-/** Every read/write the app performs. Public reads go through `domain/sql.ts`. */
+/**
+ * Every read/write the app performs. Public reads go through `domain/sql.ts`.
+ *
+ * Everything here is async — Postgres access is over the network, unlike the
+ * original embedded SQLite file, so every call site awaits these now.
+ */
 
 /* ------------------------------------------------------------------ events -- */
 
@@ -63,23 +70,25 @@ export function toEventDto(row: EventRow, masterSwitch = true): EventDto {
   };
 }
 
-export function listPublicEvents(): EventDto[] {
-  const masterSwitch = getSiteConfig().registrationEnabled;
-  return all<EventRow>(SQL.PUBLIC_EVENTS).map((row) => toEventDto(row, masterSwitch));
+async function readPublicEvents(): Promise<EventDto[]> {
+  const masterSwitch = (await getSiteConfig()).registrationEnabled;
+  const rows = await all<EventRow>(SQL.PUBLIC_EVENTS);
+  return rows.map((row) => toEventDto(row, masterSwitch));
 }
 
-export function getPublicEvent(slug: string): EventDto | null {
-  const row = get<EventRow>(SQL.PUBLIC_EVENT_BY_SLUG, slug);
+async function readPublicEvent(slug: string): Promise<EventDto | null> {
+  const row = await get<EventRow>(SQL.PUBLIC_EVENT_BY_SLUG, slug);
   if (!row) return null;
-  return toEventDto(row, getSiteConfig().registrationEnabled);
+  return toEventDto(row, (await getSiteConfig()).registrationEnabled);
 }
 
-export function listAllEvents(): EventDto[] {
-  return all<EventRow>("SELECT * FROM events ORDER BY part_number ASC").map((r) => toEventDto(r));
+export async function listAllEvents(): Promise<EventDto[]> {
+  const rows = await all<EventRow>("SELECT * FROM events ORDER BY part_number ASC");
+  return rows.map((r) => toEventDto(r));
 }
 
-export function getEventById(id: number): EventDto | null {
-  const row = get<EventRow>("SELECT * FROM events WHERE id = ?", id);
+export async function getEventById(id: number): Promise<EventDto | null> {
+  const row = await get<EventRow>("SELECT * FROM events WHERE id = ?", id);
   return row ? toEventDto(row) : null;
 }
 
@@ -92,16 +101,17 @@ export interface ProblemFilters {
   status?: string;
 }
 
-export function listPublicProblems(filters: ProblemFilters = {}): ProblemRow[] {
-  let rows = all<ProblemRow>(SQL.PUBLIC_PROBLEMS);
-  if (filters.event) rows = rows.filter((p) => p.event_slug === filters.event);
-  if (filters.category) rows = rows.filter((p) => p.category === filters.category);
-  if (filters.difficulty) rows = rows.filter((p) => p.difficulty === filters.difficulty);
-  if (filters.status) rows = rows.filter((p) => p.status === filters.status);
-  return rows;
+/**
+ * The released problem set, unfiltered. Filtering happens in `listPublicProblems`
+ * *outside* the cache on purpose: every filter combination then shares this one
+ * cache entry and this one query, instead of each combination getting its own
+ * entry that re-fetches the same rows.
+ */
+function readPublicProblems(): Promise<ProblemRow[]> {
+  return all<ProblemRow>(SQL.PUBLIC_PROBLEMS);
 }
 
-export function listProblemsForEvent(eventId: number, publicOnly: boolean): ProblemRow[] {
+function readProblemsForEvent(eventId: number, publicOnly: boolean): Promise<ProblemRow[]> {
   return publicOnly
     ? all<ProblemRow>(
         `SELECT p.* FROM problem_statements p
@@ -116,7 +126,7 @@ export function listProblemsForEvent(eventId: number, publicOnly: boolean): Prob
       );
 }
 
-export function listAllProblems(): ProblemRow[] {
+export function listAllProblems(): Promise<ProblemRow[]> {
   return all<ProblemRow>(
     `SELECT p.*, e.name AS event_name, e.slug AS event_slug, e.part_number AS event_part
      FROM problem_statements p JOIN events e ON e.id = p.event_id
@@ -124,19 +134,11 @@ export function listAllProblems(): ProblemRow[] {
   );
 }
 
-export function getProblemById(id: number): ProblemRow | null {
+export function getProblemById(id: number): Promise<ProblemRow | null> {
   return get<ProblemRow>("SELECT * FROM problem_statements WHERE id = ?", id);
 }
 
-/** Distinct categories across published problems, for the public filter bar. */
-export function listProblemCategories(): string[] {
-  return all<{ category: string }>(
-    `SELECT DISTINCT p.category FROM problem_statements p
-     JOIN events e ON e.id = p.event_id
-     WHERE p.published = 1 AND e.problems_visible = 1
-     ORDER BY p.category`,
-  ).map((r) => r.category);
-}
+
 
 /* ------------------------------------------------------------ leaderboard -- */
 
@@ -172,11 +174,11 @@ function toRankable(row: {
  * Builds a ranked leaderboard for one event slug, or the aggregate standings
  * when `scope` is "overall". Ranks are computed here on every read.
  */
-export function getLeaderboard(scope: string): LeaderboardPayload {
+async function readLeaderboard(scope: string): Promise<LeaderboardPayload> {
   const generatedAt = new Date().toISOString();
 
   if (scope === "overall") {
-    const raw = all<Parameters<typeof toRankable>[0]>(SQL.PUBLIC_LEADERBOARD_OVERALL);
+    const raw = await all<Parameters<typeof toRankable>[0]>(SQL.PUBLIC_LEADERBOARD_OVERALL);
     const rows = raw.map(toRankable);
 
     // A team enters each part as its own row, so the overall standings are
@@ -221,8 +223,8 @@ export function getLeaderboard(scope: string): LeaderboardPayload {
     };
   }
 
-  const event = get<EventRow>("SELECT * FROM events WHERE slug = ?", scope);
-  const raw = all<Parameters<typeof toRankable>[0]>(SQL.PUBLIC_LEADERBOARD_BY_EVENT, scope);
+  const event = await get<EventRow>("SELECT * FROM events WHERE slug = ?", scope);
+  const raw = await all<Parameters<typeof toRankable>[0]>(SQL.PUBLIC_LEADERBOARD_BY_EVENT, scope);
   const rows = raw.map(toRankable);
   const scoringType = event?.scoring_type ?? "points";
 
@@ -257,7 +259,7 @@ function maxUpdatedAt(rows: Array<{ updatedAt: string | null }>): string | null 
 }
 
 /** Slugs of events whose leaderboard is currently public, for the filter tabs. */
-export function listLeaderboardScopes(): Array<{ slug: string; name: string; part: number }> {
+function readLeaderboardScopes(): Promise<Array<{ slug: string; name: string; part: number }>> {
   return all<{ slug: string; name: string; part: number }>(
     `SELECT slug, name, part_number AS part FROM events
      WHERE leaderboard_visible = 1 AND status <> 'draft'
@@ -267,12 +269,12 @@ export function listLeaderboardScopes(): Array<{ slug: string; name: string; par
 
 /* ----------------------------------------------------------- announcements -- */
 
-export function listPublicAnnouncements(limit?: number): AnnouncementRow[] {
-  const rows = all<AnnouncementRow>(SQL.PUBLIC_ANNOUNCEMENTS);
+async function readPublicAnnouncements(limit?: number): Promise<AnnouncementRow[]> {
+  const rows = await all<AnnouncementRow>(SQL.PUBLIC_ANNOUNCEMENTS);
   return limit ? rows.slice(0, limit) : rows;
 }
 
-export function listAllAnnouncements(): AnnouncementRow[] {
+export function listAllAnnouncements(): Promise<AnnouncementRow[]> {
   return all<AnnouncementRow>(
     `SELECT * FROM announcements
      ORDER BY pinned DESC, COALESCE(published_at, created_at) DESC, id DESC`,
@@ -303,9 +305,9 @@ export class RegistrationError extends Error {
  * team size, duplicate names) against live database state — the browser's
  * validation is a convenience, never the authority.
  */
-export function createRegistration(input: RegistrationInput): RegistrationResult {
-  const masterSwitch = getSiteConfig().registrationEnabled;
-  const eventRow = get<EventRow>("SELECT * FROM events WHERE slug = ?", input.eventSlug);
+export async function createRegistration(input: RegistrationInput): Promise<RegistrationResult> {
+  const masterSwitch = (await getSiteConfig()).registrationEnabled;
+  const eventRow = await get<EventRow>("SELECT * FROM events WHERE slug = ?", input.eventSlug);
 
   if (!eventRow || eventRow.status === "draft") {
     throw new RegistrationError("That event is not available.", "eventSlug");
@@ -320,7 +322,7 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
   });
   if (sizeError) throw new RegistrationError(sizeError, "members");
 
-  const duplicateName = get<{ id: number }>(
+  const duplicateName = await get<{ id: number }>(
     "SELECT id FROM teams WHERE event_id = ? AND lower(team_name) = lower(?)",
     eventRow.id,
     input.teamName,
@@ -331,7 +333,7 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
 
   // One person may not join the same event twice, even under a different team.
   for (const member of input.members) {
-    const existing = get<{ id: number }>(
+    const existing = await get<{ id: number }>(
       `SELECT p.id FROM participants p
        JOIN teams t ON t.id = p.team_id
        WHERE t.event_id = ? AND lower(p.email) = lower(?)
@@ -347,10 +349,10 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
     }
   }
 
-  return transaction(() => {
-    // BEGIN IMMEDIATE serialises writers, so the sequence read below is safe.
-    // The retry covers the rare case of a code freed by a deleted team.
-    const used = get<{ count: number }>(
+  return transaction(async () => {
+    // The transaction serialises this read against concurrent registrations for
+    // the same event, so the sequence number below cannot collide under load.
+    const used = await get<{ count: number }>(
       "SELECT COUNT(*) AS count FROM teams WHERE event_id = ?",
       eventRow.id,
     );
@@ -363,9 +365,9 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
       registrationId = generateRegistrationId();
       teamCode = generateTeamCode(eventRow.part_number, (used?.count ?? 0) + 1 + attempt);
       try {
-        const result = run(
+        const result = await run(
           `INSERT INTO teams (team_name, registration_id, team_code, event_id, status)
-           VALUES (?, ?, ?, ?, 'registered')`,
+           VALUES (?, ?, ?, ?, 'registered') RETURNING id`,
           input.teamName,
           registrationId,
           teamCode,
@@ -378,8 +380,8 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
       }
     }
 
-    input.members.forEach((member, index) => {
-      run(
+    for (const [index, member] of input.members.entries()) {
+      await run(
         `INSERT INTO participants (team_id, name, college, email, phone, is_leader)
          VALUES (?, ?, ?, ?, ?, ?)`,
         teamId,
@@ -389,10 +391,10 @@ export function createRegistration(input: RegistrationInput): RegistrationResult
         member.phone,
         index === 0 ? 1 : 0,
       );
-    });
+    }
 
     // Seed a zero score row so the team appears on the leaderboard immediately.
-    run("INSERT INTO scores (team_id, event_id) VALUES (?, ?)", teamId, eventRow.id);
+    await run("INSERT INTO scores (team_id, event_id) VALUES (?, ?)", teamId, eventRow.id);
 
     return { registrationId, teamCode, teamId };
   });
@@ -409,14 +411,14 @@ export interface RegistrationDetail {
  * that acts as the bearer token for this receipt — participant contact details
  * are never listed publicly or enumerable.
  */
-export function getRegistrationDetail(registrationId: string): RegistrationDetail | null {
-  const team = get<TeamRow>("SELECT * FROM teams WHERE registration_id = ?", registrationId);
+export async function getRegistrationDetail(registrationId: string): Promise<RegistrationDetail | null> {
+  const team = await get<TeamRow>("SELECT * FROM teams WHERE registration_id = ?", registrationId);
   if (!team) return null;
 
-  const eventRow = get<EventRow>("SELECT * FROM events WHERE id = ?", team.event_id);
+  const eventRow = await get<EventRow>("SELECT * FROM events WHERE id = ?", team.event_id);
   if (!eventRow) return null;
 
-  const participants = all<ParticipantRow>(
+  const participants = await all<ParticipantRow>(
     "SELECT * FROM participants WHERE team_id = ? ORDER BY is_leader DESC, id ASC",
     team.id,
   );
@@ -434,8 +436,10 @@ export interface TeamListItem extends TeamRow {
   score: number | null;
 }
 
-export function listTeams(filters: { event?: string; status?: string; q?: string } = {}): TeamListItem[] {
-  const rows = all<TeamListItem>(
+export async function listTeams(
+  filters: { event?: string; status?: string; q?: string } = {},
+): Promise<TeamListItem[]> {
+  const rows = await all<TeamListItem>(
     `SELECT t.*, e.name AS event_name, e.slug AS event_slug, e.part_number,
             (SELECT COUNT(*) FROM participants p WHERE p.team_id = t.id) AS member_count,
             (SELECT s.score FROM scores s WHERE s.team_id = t.id AND s.event_id = t.event_id) AS score
@@ -455,7 +459,7 @@ export function listTeams(filters: { event?: string; status?: string; q?: string
   });
 }
 
-export function getTeamById(id: number): TeamListItem | null {
+export function getTeamById(id: number): Promise<TeamListItem | null> {
   return get<TeamListItem>(
     `SELECT t.*, e.name AS event_name, e.slug AS event_slug, e.part_number,
             (SELECT COUNT(*) FROM participants p WHERE p.team_id = t.id) AS member_count,
@@ -465,7 +469,7 @@ export function getTeamById(id: number): TeamListItem | null {
   );
 }
 
-export function listParticipants(teamId: number): ParticipantRow[] {
+export function listParticipants(teamId: number): Promise<ParticipantRow[]> {
   return all<ParticipantRow>(
     "SELECT * FROM participants WHERE team_id = ? ORDER BY is_leader DESC, id ASC",
     teamId,
@@ -479,7 +483,7 @@ export interface ParticipantListItem extends ParticipantRow {
   event_slug: string;
 }
 
-export function listAllParticipants(): ParticipantListItem[] {
+export function listAllParticipants(): Promise<ParticipantListItem[]> {
   return all<ParticipantListItem>(
     `SELECT p.*, t.team_name, t.team_code, e.name AS event_name, e.slug AS event_slug
      FROM participants p
@@ -505,8 +509,8 @@ export interface ScoreListItem {
   updated_at: string | null;
 }
 
-export function listScores(eventSlug?: string): ScoreListItem[] {
-  const rows = all<ScoreListItem>(
+export async function listScores(eventSlug?: string): Promise<ScoreListItem[]> {
+  const rows = await all<ScoreListItem>(
     `SELECT t.id AS team_id, e.id AS event_id, t.team_name, t.team_code,
             e.name AS event_name, e.slug AS event_slug,
             COALESCE(s.score, 0) AS score,
@@ -530,16 +534,16 @@ export function upsertScore(input: {
   problemsSolved: number;
   penalty: number;
   timeSeconds: number;
-}): void {
-  run(
+}): Promise<RunResult> {
+  return run(
     `INSERT INTO scores (team_id, event_id, score, problems_solved, penalty, time_seconds, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+     VALUES (?, ?, ?, ?, ?, ?, now_iso())
      ON CONFLICT (team_id, event_id) DO UPDATE SET
        score = excluded.score,
        problems_solved = excluded.problems_solved,
        penalty = excluded.penalty,
        time_seconds = excluded.time_seconds,
-       updated_at = datetime('now')`,
+       updated_at = now_iso()`,
     input.teamId,
     input.eventId,
     input.score,
@@ -551,11 +555,11 @@ export function upsertScore(input: {
 
 /* ------------------------------------------------- shortlists and results -- */
 
-export function listPublicShortlists(): ShortlistRow[] {
+function readPublicShortlists(): Promise<ShortlistRow[]> {
   return all<ShortlistRow>(SQL.PUBLIC_SHORTLISTS);
 }
 
-export function listAllShortlists(): ShortlistRow[] {
+export function listAllShortlists(): Promise<ShortlistRow[]> {
   return all<ShortlistRow>(
     `SELECT sl.*, t.team_name, t.team_code, e.name AS event_name, e.slug AS event_slug, e.part_number
      FROM shortlists sl
@@ -565,11 +569,11 @@ export function listAllShortlists(): ShortlistRow[] {
   );
 }
 
-export function listPublicResults(): ResultRow[] {
+function readPublicResults(): Promise<ResultRow[]> {
   return all<ResultRow>(SQL.PUBLIC_RESULTS);
 }
 
-export function listAllResults(): ResultRow[] {
+export function listAllResults(): Promise<ResultRow[]> {
   return all<ResultRow>(
     `SELECT r.*, t.team_name, t.team_code, e.name AS event_name, e.slug AS event_slug, e.part_number
      FROM results r
@@ -581,16 +585,16 @@ export function listAllResults(): ResultRow[] {
 
 /* ------------------------------------------- prizes, faqs, rules, timeline -- */
 
-export const listPublicPrizes = (): PrizeRow[] => all<PrizeRow>(SQL.PUBLIC_PRIZES);
-export const listAllPrizes = (): PrizeRow[] =>
+const readPublicPrizes = (): Promise<PrizeRow[]> => all<PrizeRow>(SQL.PUBLIC_PRIZES);
+export const listAllPrizes = (): Promise<PrizeRow[]> =>
   all<PrizeRow>(
     `SELECT p.*, e.name AS event_name, e.slug AS event_slug, e.part_number
      FROM prizes p LEFT JOIN events e ON e.id = p.event_id
      ORDER BY p.sort_order ASC, p.id ASC`,
   );
 
-export const listPublicFaqs = (): FaqRow[] => all<FaqRow>(SQL.PUBLIC_FAQS);
-export const listAllFaqs = (): FaqRow[] =>
+const readPublicFaqs = (): Promise<FaqRow[]> => all<FaqRow>(SQL.PUBLIC_FAQS);
+export const listAllFaqs = (): Promise<FaqRow[]> =>
   all<FaqRow>("SELECT * FROM faqs ORDER BY sort_order ASC, id ASC");
 
 export interface RuleSection {
@@ -600,8 +604,9 @@ export interface RuleSection {
   items: string[];
 }
 
-export function listPublicRules(): RuleSection[] {
-  return all<RuleRow>(SQL.PUBLIC_RULES).map((row) => ({
+async function readPublicRules(): Promise<RuleSection[]> {
+  const rows = await all<RuleRow>(SQL.PUBLIC_RULES);
+  return rows.map((row) => ({
     id: row.id,
     section: row.section,
     title: row.title,
@@ -609,25 +614,41 @@ export function listPublicRules(): RuleSection[] {
   }));
 }
 
-export const listAllRules = (): RuleRow[] =>
+export const listAllRules = (): Promise<RuleRow[]> =>
   all<RuleRow>("SELECT * FROM rules ORDER BY sort_order ASC, id ASC");
 
-export const listPublicTimeline = (): TimelineRow[] => all<TimelineRow>(SQL.PUBLIC_TIMELINE);
-export const listAllTimeline = (): TimelineRow[] =>
+const readPublicTimeline = (): Promise<TimelineRow[]> => all<TimelineRow>(SQL.PUBLIC_TIMELINE);
+export const listAllTimeline = (): Promise<TimelineRow[]> =>
   all<TimelineRow>("SELECT * FROM timeline ORDER BY sort_order ASC, id ASC");
 
 /**
  * The next timeline stage that has not started yet — drives the hero countdown.
  * Returns null once everything has begun, so the UI can switch messaging.
+ *
+ * Filtered and sorted in JS (via the same lenient `parseStamp` the UI uses)
+ * rather than with SQLite's forgiving `datetime()` function, since `starts_at`
+ * is admin-entered free text and not guaranteed to be a format Postgres's
+ * stricter date parser accepts.
  */
-export function getNextMilestone(): { title: string; startsAt: string } | null {
-  const row = get<{ title: string; starts_at: string }>(
+async function readNextMilestone(): Promise<{ title: string; startsAt: string } | null> {
+  const rows = await all<{ title: string; starts_at: string | null }>(
     `SELECT title, starts_at FROM timeline
      WHERE published = 1 AND starts_at IS NOT NULL AND starts_at <> ''
-       AND datetime(starts_at) > datetime('now')
-     ORDER BY datetime(starts_at) ASC LIMIT 1`,
+     ORDER BY starts_at ASC`,
   );
-  return row ? { title: row.title, startsAt: row.starts_at } : null;
+
+  const now = Date.now();
+  let best: { title: string; startsAt: string; when: number } | null = null;
+
+  for (const row of rows) {
+    const parsed = parseStamp(row.starts_at);
+    if (!parsed || parsed.getTime() <= now) continue;
+    if (!best || parsed.getTime() < best.when) {
+      best = { title: row.title, startsAt: row.starts_at!, when: parsed.getTime() };
+    }
+  }
+
+  return best ? { title: best.title, startsAt: best.startsAt } : null;
 }
 
 /* ------------------------------------------------------------ admin stats -- */
@@ -643,26 +664,138 @@ export interface AdminStats {
   registrationsToday: number;
 }
 
-export function getAdminStats(): AdminStats {
-  const count = (sql: string): number => get<{ c: number }>(sql)?.c ?? 0;
+export async function getAdminStats(): Promise<AdminStats> {
+  const count = async (sql: string): Promise<number> => (await get<{ c: number }>(sql))?.c ?? 0;
 
-  return {
-    teams: count("SELECT COUNT(*) AS c FROM teams"),
-    participants: count("SELECT COUNT(*) AS c FROM participants"),
-    activeEvents: count(
+  const [
+    teams,
+    participants,
+    activeEvents,
+    activeProblems,
+    publishedAnnouncements,
+    shortlisted,
+    latestAnnouncement,
+    registrationsToday,
+  ] = await Promise.all([
+    count("SELECT COUNT(*) AS c FROM teams"),
+    count("SELECT COUNT(*) AS c FROM participants"),
+    count(
       "SELECT COUNT(*) AS c FROM events WHERE status IN ('registration_open','active','shortlisting')",
     ),
-    activeProblems: count(
-      "SELECT COUNT(*) AS c FROM problem_statements WHERE published = 1 AND status = 'active'",
-    ),
-    publishedAnnouncements: count("SELECT COUNT(*) AS c FROM announcements WHERE published = 1"),
-    shortlisted: count("SELECT COUNT(*) AS c FROM shortlists WHERE status = 'shortlisted'"),
-    latestAnnouncement: get<AnnouncementRow>(
+    count("SELECT COUNT(*) AS c FROM problem_statements WHERE published = 1 AND status = 'active'"),
+    count("SELECT COUNT(*) AS c FROM announcements WHERE published = 1"),
+    count("SELECT COUNT(*) AS c FROM shortlists WHERE status = 'shortlisted'"),
+    get<AnnouncementRow>(
       `SELECT * FROM announcements WHERE published = 1
        ORDER BY COALESCE(published_at, created_at) DESC LIMIT 1`,
     ),
-    registrationsToday: count(
-      "SELECT COUNT(*) AS c FROM teams WHERE date(created_at) = date('now')",
+    count(
+      "SELECT COUNT(*) AS c FROM teams WHERE created_at::date = (now() AT TIME ZONE 'utc')::date",
     ),
+  ]);
+
+  return {
+    teams,
+    participants,
+    activeEvents,
+    activeProblems,
+    publishedAnnouncements,
+    shortlisted,
+    latestAnnouncement,
+    registrationsToday,
   };
 }
+
+/* ------------------------------------------------------------- cached reads -- */
+/**
+ * Public reads go through the Next.js data cache (see src/lib/cache.ts): an
+ * admin write busts the matching tag, and the TTL bounds staleness everywhere
+ * the bust does not reach. Admin reads above are intentionally left uncached.
+ */
+
+export const listPublicEvents = cachedRead(readPublicEvents, ["public-events"], {
+  // Registration windows are derived from the settings master switch too.
+  tags: [TAG.events, TAG.settings],
+  revalidate: TTL.config,
+});
+
+export const getPublicEvent = cachedRead(readPublicEvent, ["public-event"], {
+  tags: [TAG.events, TAG.settings],
+  revalidate: TTL.config,
+});
+
+const listAllPublicProblems = cachedRead(readPublicProblems, ["public-problems"], {
+  tags: [TAG.problems, TAG.events],
+  revalidate: TTL.content,
+});
+
+/** Filters the shared cached problem set — no extra query per filter combination. */
+export async function listPublicProblems(filters: ProblemFilters = {}): Promise<ProblemRow[]> {
+  let rows = await listAllPublicProblems();
+  if (filters.event) rows = rows.filter((p) => p.event_slug === filters.event);
+  if (filters.category) rows = rows.filter((p) => p.category === filters.category);
+  if (filters.difficulty) rows = rows.filter((p) => p.difficulty === filters.difficulty);
+  if (filters.status) rows = rows.filter((p) => p.status === filters.status);
+  return rows;
+}
+
+/** Derived from the same cached set the problem list uses, so it costs no query. */
+export async function listProblemCategories(): Promise<string[]> {
+  const rows = await listAllPublicProblems();
+  return [...new Set(rows.map((r) => r.category))].sort((a, b) => a.localeCompare(b));
+}
+
+export const listProblemsForEvent = cachedRead(readProblemsForEvent, ["event-problems"], {
+  tags: [TAG.problems, TAG.events],
+  revalidate: TTL.content,
+});
+
+export const getLeaderboard = cachedRead(readLeaderboard, ["leaderboard"], {
+  tags: [TAG.leaderboard, TAG.events],
+  revalidate: TTL.leaderboard,
+});
+
+export const listLeaderboardScopes = cachedRead(readLeaderboardScopes, ["leaderboard-scopes"], {
+  tags: [TAG.events],
+  revalidate: TTL.config,
+});
+
+export const listPublicAnnouncements = cachedRead(readPublicAnnouncements, ["public-announcements"], {
+  tags: [TAG.announcements],
+  revalidate: TTL.content,
+});
+
+export const listPublicShortlists = cachedRead(readPublicShortlists, ["public-shortlists"], {
+  tags: [TAG.shortlists],
+  revalidate: TTL.content,
+});
+
+export const listPublicResults = cachedRead(readPublicResults, ["public-results"], {
+  tags: [TAG.results, TAG.events],
+  revalidate: TTL.content,
+});
+
+export const listPublicPrizes = cachedRead(readPublicPrizes, ["public-prizes"], {
+  tags: [TAG.prizes],
+  revalidate: TTL.static,
+});
+
+export const listPublicFaqs = cachedRead(readPublicFaqs, ["public-faqs"], {
+  tags: [TAG.faqs],
+  revalidate: TTL.static,
+});
+
+export const listPublicRules = cachedRead(readPublicRules, ["public-rules"], {
+  tags: [TAG.rules],
+  revalidate: TTL.static,
+});
+
+export const listPublicTimeline = cachedRead(readPublicTimeline, ["public-timeline"], {
+  tags: [TAG.timeline],
+  revalidate: TTL.config,
+});
+
+export const getNextMilestone = cachedRead(readNextMilestone, ["next-milestone"], {
+  tags: [TAG.timeline],
+  revalidate: TTL.config,
+});

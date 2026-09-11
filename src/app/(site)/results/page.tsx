@@ -17,9 +17,8 @@ const POSITION_STYLES: Record<number, string> = {
   3: "text-part3",
 };
 
-export default function ResultsPage() {
-  const results = listPublicResults();
-  const shortlists = listPublicShortlists();
+export default async function ResultsPage() {
+  const [results, shortlists] = await Promise.all([listPublicResults(), listPublicShortlists()]);
 
   // Group results by event; `event_id === null` is the overall standing.
   const byEvent = new Map<string, typeof results>();

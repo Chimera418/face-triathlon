@@ -10,9 +10,8 @@ export const metadata: Metadata = {
   description: "Answers to common questions about TRIALATHON eligibility, teams, scoring and submissions.",
 };
 
-export default function FaqPage() {
-  const faqs = listPublicFaqs();
-  const config = getSiteConfig();
+export default async function FaqPage() {
+  const [faqs, config] = await Promise.all([listPublicFaqs(), getSiteConfig()]);
 
   return (
     <>

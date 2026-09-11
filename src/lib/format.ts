@@ -15,7 +15,7 @@ const TZ = "UTC";
  *   "2026-08-25T08:20"           datetime-local from an admin form
  *   "2026-08-25T08:20:15.000Z"   ISO from new Date().toISOString()
  */
-function parseStamp(value: string | null | undefined): Date | null {
+export function parseStamp(value: string | null | undefined): Date | null {
   if (!value) return null;
 
   const text = value.trim();

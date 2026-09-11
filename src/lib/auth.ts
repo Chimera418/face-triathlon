@@ -56,7 +56,7 @@ export async function getAdminSession(): Promise<SessionPayload | null> {
   if (!payload) return null;
 
   // The admin may have been deleted since the cookie was issued.
-  const admin = get<{ id: number }>("SELECT id FROM admins WHERE id = ?", payload.sub);
+  const admin = await get<{ id: number }>("SELECT id FROM admins WHERE id = ?", payload.sub);
   return admin ? payload : null;
 }
 
@@ -105,7 +105,7 @@ export async function login(email: string, password: string, clientKey: string):
     return { ok: false, error: "Too many failed attempts. Try again in a few minutes." };
   }
 
-  const admin = get<AdminRow>("SELECT * FROM admins WHERE lower(email) = lower(?)", email);
+  const admin = await get<AdminRow>("SELECT * FROM admins WHERE lower(email) = lower(?)", email);
 
   // Always run a verification so timing does not reveal whether the email exists.
   const stored = admin?.password_hash ?? "scrypt$16384$8$1$AAAAAAAAAAAAAAAAAAAAAA==$AAAA";
@@ -151,12 +151,15 @@ export async function createAdmin(
   const strengthError = passwordStrengthError(password);
   if (strengthError) return { ok: false, error: strengthError };
 
-  const existing = get<{ id: number }>("SELECT id FROM admins WHERE lower(email) = lower(?)", email);
+  const existing = await get<{ id: number }>(
+    "SELECT id FROM admins WHERE lower(email) = lower(?)",
+    email,
+  );
   if (existing) return { ok: false, error: "An admin with that email already exists." };
 
   const hash = await hashPassword(password);
-  const result = run(
-    "INSERT INTO admins (name, email, password_hash, role) VALUES (?, ?, ?, ?)",
+  const result = await run(
+    "INSERT INTO admins (name, email, password_hash, role) VALUES (?, ?, ?, ?) RETURNING id",
     name,
     email.toLowerCase(),
     hash,

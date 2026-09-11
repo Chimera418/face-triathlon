@@ -61,11 +61,13 @@ function StatCard({
   );
 }
 
-export default function AdminDashboard() {
-  const stats = getAdminStats();
-  const events = listAllEvents();
-  const announcements = listPublicAnnouncements(3);
-  const config = getSiteConfig();
+export default async function AdminDashboard() {
+  const [stats, events, announcements, config] = await Promise.all([
+    getAdminStats(),
+    listAllEvents(),
+    listPublicAnnouncements(3),
+    getSiteConfig(),
+  ]);
 
   return (
     <>

@@ -11,8 +11,8 @@ export const metadata: Metadata = {
   description: "Official TRIALATHON updates: releases, shortlists, schedule changes and results.",
 };
 
-export default function AnnouncementsPage() {
-  const announcements = listPublicAnnouncements();
+export default async function AnnouncementsPage() {
+  const announcements = await listPublicAnnouncements();
 
   return (
     <>

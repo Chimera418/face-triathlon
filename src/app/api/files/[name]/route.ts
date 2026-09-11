@@ -1,22 +1,21 @@
-import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
-
 import {
   ALLOWED_UPLOAD_TYPES,
   STORED_NAME_PATTERN,
   STORED_NAME_PREFIX_LENGTH,
-  uploadDir,
+  downloadFromStorage,
 } from "@/lib/uploads";
 import { handle, fail } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
 
 /**
- * GET /api/files/[name] — serves an uploaded problem statement.
+ * GET /api/files/[name] — serves an uploaded problem statement out of
+ * Supabase Storage.
  *
- * The name is pattern-checked and the resolved path is confined to the upload
- * directory, so `../` traversal cannot reach anything else on disk. Files are
- * always sent as attachments with `nosniff`, so nothing executes in the browser.
+ * The name is pattern-checked before it ever reaches Storage, so no request
+ * can address an object outside the naming scheme this app itself generated.
+ * Files are always sent as attachments with `nosniff`, so nothing executes in
+ * the browser and the bucket's internal structure is never exposed directly.
  */
 export function GET(
   _request: Request,
@@ -27,22 +26,12 @@ export function GET(
 
     if (!STORED_NAME_PATTERN.test(name)) return fail(400, "Invalid file name.");
 
-    const directory = path.resolve(uploadDir());
-    const target = path.resolve(directory, name);
-    if (!target.startsWith(directory + path.sep)) return fail(400, "Invalid file name.");
-
-    try {
-      const info = await stat(target);
-      if (!info.isFile()) return fail(404, "File not found.");
-    } catch {
-      return fail(404, "File not found.");
-    }
+    const body = await downloadFromStorage(name);
+    if (!body) return fail(404, "File not found.");
 
     const extension = name.split(".").pop()?.toLowerCase() ?? "";
     const contentType = ALLOWED_UPLOAD_TYPES.get(extension) ?? "application/octet-stream";
     const downloadName = name.slice(STORED_NAME_PREFIX_LENGTH) || "problem-statement";
-
-    const body = await readFile(target);
 
     return new Response(new Uint8Array(body), {
       headers: {

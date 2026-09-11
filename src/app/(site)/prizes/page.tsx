@@ -17,8 +17,8 @@ const GROUPS = [
   { key: "certificate", title: "Certificates", blurb: "Recognition for everyone who competes." },
 ] as const;
 
-export default function PrizesPage() {
-  const prizes = listPublicPrizes();
+export default async function PrizesPage() {
+  const prizes = await listPublicPrizes();
 
   return (
     <>
